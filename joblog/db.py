@@ -28,10 +28,13 @@ CREATE INDEX IF NOT EXISTS ix_job_logs_job_id ON job_logs(job_id, id);
 
 -- One row per backup attempt.  A row is only ever exposed through the API
 -- once status == 'ready'; rows in other states are implementation detail.
+-- 'repairing' means a same-number repair is in flight: no API read path
+-- (verify/download/restore) is allowed to touch any copy while it is set.
 CREATE TABLE IF NOT EXISTS backups (
     id             TEXT PRIMARY KEY,
-    status         TEXT NOT NULL CHECK (status IN ('staging','ready','failed')),
+    status         TEXT NOT NULL CHECK (status IN ('staging','ready','failed','repairing')),
     root           TEXT NOT NULL,
+    replica_root   TEXT,
     snapshot_count INTEGER,
     snapshot_max_id INTEGER,
     db_file        TEXT NOT NULL,
@@ -41,6 +44,34 @@ CREATE TABLE IF NOT EXISTS backups (
     created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     completed_at   TEXT
 );
+"""
+
+# Rebuild migration for databases created by the single-copy version: add the
+# replica_root column and the 'repairing' status.  Row contents and primary
+# keys are preserved, so old single-copy backups keep working unchanged.
+_MIGRATE_TABLE = """
+CREATE TABLE backups_new (
+    id             TEXT PRIMARY KEY,
+    status         TEXT NOT NULL CHECK (status IN ('staging','ready','failed','repairing')),
+    root           TEXT NOT NULL,
+    replica_root   TEXT,
+    snapshot_count INTEGER,
+    snapshot_max_id INTEGER,
+    db_file        TEXT NOT NULL,
+    db_sha256      TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    failure_reason TEXT,
+    created_at     TEXT NOT NULL,
+    completed_at   TEXT
+);
+INSERT INTO backups_new
+    (id, status, root, replica_root, snapshot_count, snapshot_max_id,
+     db_file, db_sha256, manifest_sha256, failure_reason, created_at, completed_at)
+SELECT id, status, root, NULL, snapshot_count, snapshot_max_id,
+       db_file, db_sha256, manifest_sha256, failure_reason, created_at, completed_at
+FROM backups;
+DROP TABLE backups;
+ALTER TABLE backups_new RENAME TO backups;
 """
 
 
@@ -75,6 +106,12 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(backups)").fetchall()
+            }
+            if "replica_root" not in cols:
+                # Databases from the single-copy release.
+                conn.executescript(_MIGRATE_TABLE)
         finally:
             conn.close()
 

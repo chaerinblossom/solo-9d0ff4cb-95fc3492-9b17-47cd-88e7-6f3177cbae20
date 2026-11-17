@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY joblog ./joblog
 
 RUN useradd --create-home --uid 10001 joblog \
-    && mkdir -p /data/joblogs /data/backups /data/restores \
+    && mkdir -p /data/joblogs /data/backups /data/backup-replicas /data/restores \
     && chown -R joblog:joblog /data
 USER joblog
 

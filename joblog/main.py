@@ -17,6 +17,7 @@ from .backup import (
     BackupManager,
     BackupNotFound,
     BackupVerificationError,
+    RepairError,
     RestoreError,
     TargetExistsError,
 )
@@ -53,6 +54,14 @@ class BackupView(BaseModel):
     snapshot_row_count: int | None
     snapshot_max_id: int | None
     download_url: str
+    copies: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Health of each on-disk copy. Dual-copy backups report "
+            "'primary'/'replica' as 'healthy' or 'corrupt'; legacy "
+            "single-copy backups report {'primary': 'single'}."
+        ),
+    )
 
 
 class BackupList(BaseModel):
@@ -67,6 +76,27 @@ class VerifyResult(BaseModel):
     manifest_sha256: str
     snapshot_row_count: int | None
     snapshot_max_id: int | None
+    copies: dict[str, str] = Field(default_factory=dict)
+
+
+class RepairRequest(BaseModel):
+    confirm: bool = Field(
+        default=False,
+        description=(
+            "Must be true. Repair rebuilds a missing/corrupt copy from the "
+            "other verified copy; the backup id does not change."
+        ),
+    )
+
+
+class RepairResultView(BaseModel):
+    id: str
+    status: Literal["ready"]
+    copies: dict[str, str]
+    repaired: list[str]
+    db_sha256: str
+    manifest_sha256: str
+    download_url: str
 
 
 class RestoreRequest(BaseModel):
@@ -98,6 +128,7 @@ class Health(BaseModel):
     status: str
     database: str
     backups_dir: str
+    replicas_dir: str
     restores_dir: str
 
 
@@ -130,7 +161,12 @@ def create_app(
     )
 
     database = Database(db_file)
-    manager = BackupManager(database, backups)
+    replica_dir = Path(
+        os.environ.get(
+            "JOBLOG_REPLICAS_DIR", backups.parent / "backup-replicas"
+        )
+    )
+    manager = BackupManager(database, backups, replica_root=replica_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -144,19 +180,24 @@ def create_app(
         title="Job Log Service",
         version="1.0.0",
         description=(
-            "Append-only job logs with consistent, immutable backups and verified restore.\n\n"
+            "Append-only job logs with consistent, immutable backups, two "
+            "independently verified copies per backup, same-number repair and "
+            "verified restore.\n\n"
             "Backups are published only after the snapshot and its SHA-256 manifest have "
-            "been verified. Restores target an independent database file and leave the "
-            "source database writable."
+            "been verified in both copy directories. A damaged copy can be repaired from "
+            "the other one without changing the backup id. Restores target an independent "
+            "database file and leave the source database writable."
         ),
         lifespan=lifespan,
     )
     app.state.database = database
     app.state.manager = manager
     app.state.restore_dir = restores
+    app.state.replica_dir = replica_dir
     app.state.paths = {
         "database": db_file,
         "backups": backups,
+        "replicas": replica_dir,
         "restores": restores,
     }
 
@@ -166,6 +207,7 @@ def create_app(
             status="ok",
             database=db_file.as_posix(),
             backups_dir=backups.as_posix(),
+            replicas_dir=replica_dir.as_posix(),
             restores_dir=restores.as_posix(),
         )
 
@@ -272,6 +314,52 @@ def create_app(
             raise HTTPException(
                 status_code=409, detail=f"verification failed: {exc}"
             ) from exc
+
+    @app.post(
+        "/backups/{backup_id}/repair",
+        response_model=RepairResultView,
+        tags=["backups"],
+        summary="Repair a missing/corrupt copy from the other verified copy",
+        description=(
+            "Same-number repair: the damaged independent copy is rebuilt from "
+            "the healthy one. The donor must pass manifest digests, the "
+            "digests recorded in the database and a SQLite integrity check; "
+            "the rebuilt copy is verified identically before being swapped in. "
+            "The backup id never changes, so the original download and restore "
+            "URLs keep working. While the repair runs the backup is invisible "
+            "to verify/download/restore. Repair is refused (409) when both "
+            "copies are bad or for legacy single-copy backups."
+        ),
+    )
+    def repair_backup(backup_id: str, request: RepairRequest) -> RepairResultView:
+        if not request.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="repair must be confirmed with {\"confirm\": true}",
+            )
+        try:
+            result = manager.repair(backup_id)
+        except BackupNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RepairError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BackupVerificationError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"repair verification failed: {exc}"
+            ) from exc
+        except (BackupError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(
+                status_code=500, detail=f"repair failed: {exc}"
+            ) from exc
+        return RepairResultView(
+            id=result.id,
+            status="ready",
+            copies=result.copies,
+            repaired=result.repaired,
+            db_sha256=result.db_sha256,
+            manifest_sha256=result.manifest_sha256,
+            download_url=f"/backups/{result.id}/download",
+        )
 
     @app.get(
         "/backups/{backup_id}/download",
